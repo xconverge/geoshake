@@ -46,7 +46,7 @@ class Lsm6Spi {
   // Returns the number of sensors that answered with a known WHO_AM_I.
   int begin(int sclk, int miso, int mosi, const int *csPins, int count) {
     count_ = (count > MAX_SENSORS) ? MAX_SENSORS : count;
-    settings_ = SPISettings(2000000, MSBFIRST, SPI_MODE3);
+    settings_ = SPISettings(500000, MSBFIRST, SPI_MODE3);
 
     for (int i = 0; i < count_; i++) {
       cs_[i] = csPins[i];
@@ -114,7 +114,7 @@ class Lsm6Spi {
   uint8_t whoami_[MAX_SENSORS] = {0, 0, 0, 0};
   int count_ = 0;
   int found_ = 0;
-  SPISettings settings_ = SPISettings(2000000, MSBFIRST, SPI_MODE3);
+  SPISettings settings_ = SPISettings(500000, MSBFIRST, SPI_MODE3);
 
   uint8_t readReg(int i, uint8_t reg) {
     SPI.beginTransaction(settings_);

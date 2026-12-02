@@ -445,6 +445,20 @@ void loop() {
   double s[2][3];
   bool ok0 = sensors.read(0, s[0]);
   bool ok1 = (SENSOR_COUNT > 1) ? sensors.read(1, s[1]) : false;
+
+  // Diagnostic only: assumes both sensors are flat
+// and oriented in the same direction.
+if (ok0 && ok1) {
+  if (fabs(s[0][2] - s[1][2]) > 1.0) {
+    Serial.printf(
+      "[SENSOR MISMATCH] Z0=%.4f Z1=%.4f diff=%.4f\n",
+      s[0][2],
+      s[1][2],
+      fabs(s[0][2] - s[1][2])
+    );
+  }
+}
+
   if (!ok0 && !ok1) return;
   if (!ok0) { s[0][0] = s[1][0]; s[0][1] = s[1][1]; s[0][2] = s[1][2]; }
 
