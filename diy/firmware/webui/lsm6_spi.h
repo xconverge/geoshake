@@ -44,32 +44,95 @@ static const int MAX_SENSORS = 4;
 class Lsm6Spi {
  public:
   // Returns the number of sensors that answered with a known WHO_AM_I.
-  int begin(int sclk, int miso, int mosi, const int *csPins, int count) {
-    count_ = (count > MAX_SENSORS) ? MAX_SENSORS : count;
-    settings_ = SPISettings(2000000, MSBFIRST, SPI_MODE3);
+  int begin(int sclk, int miso, int mosi,
+          const int *csPins, int count) {
 
-    for (int i = 0; i < count_; i++) {
-      cs_[i] = csPins[i];
-      pinMode(cs_[i], OUTPUT);
-      digitalWrite(cs_[i], HIGH);
-    }
-    SPI.begin(sclk, miso, mosi, -1);
-    delay(10);
+  count_ = (count > MAX_SENSORS) ? MAX_SENSORS : count;
+  settings_ = SPISettings(500000, MSBFIRST, SPI_MODE3);
 
-    found_ = 0;
-    for (int i = 0; i < count_; i++) {
-      const uint8_t id = readReg(i, REG_WHO_AM_I);
-      whoami_[i] = id;
-      present_[i] = (id == WHOAMI_LSM6DS3 || id == WHOAMI_LSM6DS3TRC || id == WHOAMI_LSM6DSO);
-      if (present_[i]) {
-        writeReg(i, REG_CTRL3_C, CTRL3_C_BDU_IFINC);
-        writeReg(i, REG_CTRL1_XL, CTRL1_XL_104HZ_2G);
-        found_++;
-      }
-    }
-    delay(20);   // let the first conversions land
-    return found_;
+  // Deselect every sensor before starting SPI.
+  for (int i = 0; i < count_; i++) {
+    cs_[i] = csPins[i];
+    digitalWrite(cs_[i], HIGH);
+    pinMode(cs_[i], OUTPUT);
+    digitalWrite(cs_[i], HIGH);
+
+    present_[i] = false;
+    whoami_[i] = 0;
   }
+
+  // Establish the correct idle state for SPI mode 3.
+  pinMode(sclk, OUTPUT);
+  digitalWrite(sclk, HIGH);
+
+  pinMode(mosi, OUTPUT);
+  digitalWrite(mosi, HIGH);
+
+  pinMode(miso, INPUT);
+
+  delay(100);
+
+  SPI.begin(sclk, miso, mosi, -1);
+  delay(100);
+
+  // Attempt a software reset on every sensor,
+  // even if its initial WHO_AM_I is incorrect.
+  for (int i = 0; i < count_; i++) {
+    writeReg(i, REG_CTRL3_C, 0x01);
+    delay(100);
+  }
+
+  // Identify and configure each sensor.
+  found_ = 0;
+
+  for (int i = 0; i < count_; i++) {
+
+    uint8_t id = 0;
+
+    // Retry identification instead of giving up
+    // after a single failed SPI transaction.
+    for (int attempt = 0; attempt < 10; attempt++) {
+
+      id = readReg(i, REG_WHO_AM_I);
+
+      if (id == WHOAMI_LSM6DS3 ||
+          id == WHOAMI_LSM6DS3TRC ||
+          id == WHOAMI_LSM6DSO) {
+        break;
+      }
+
+      delay(20);
+    }
+
+    whoami_[i] = id;
+
+    present_[i] =
+        (id == WHOAMI_LSM6DS3 ||
+         id == WHOAMI_LSM6DS3TRC ||
+         id == WHOAMI_LSM6DSO);
+
+    if (present_[i]) {
+
+      // Disable I2C on the LSM6DS3.
+      // Preserve other CTRL4_C register settings.
+      if (id == WHOAMI_LSM6DS3) {
+        uint8_t ctrl4 = readReg(i, 0x13);
+        writeReg(i, 0x13, ctrl4 | 0x04);
+      }
+
+      // Block data update and auto-increment.
+      writeReg(i, REG_CTRL3_C, CTRL3_C_BDU_IFINC);
+
+      // Configure 104 Hz, +/-2g.
+      writeReg(i, REG_CTRL1_XL, CTRL1_XL_104HZ_2G);
+
+      found_++;
+    }
+  }
+
+  delay(100);
+  return found_;
+}
 
   int count() const { return count_; }
   int found() const { return found_; }
@@ -114,7 +177,7 @@ class Lsm6Spi {
   uint8_t whoami_[MAX_SENSORS] = {0, 0, 0, 0};
   int count_ = 0;
   int found_ = 0;
-  SPISettings settings_ = SPISettings(2000000, MSBFIRST, SPI_MODE3);
+  SPISettings settings_ = SPISettings(500000, MSBFIRST, SPI_MODE3);
 
   uint8_t readReg(int i, uint8_t reg) {
     SPI.beginTransaction(settings_);
