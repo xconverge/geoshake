@@ -29,6 +29,10 @@
 #include "stalta.h"
 #include "golden.h"
 #include "lsm6_spi.h"
+#include <WiFi.h>
+#include <MQTT.h>
+#include <ArduinoJson.h>
+#include "secrets.h"
 
 using namespace geoshake;
 
@@ -61,6 +65,274 @@ static uint32_t lastStatusMs = 0;
 static uint32_t rateWindowStart = 0;
 static uint32_t rateWindowSamples = 0;
 static double   measuredRate = 0.0;
+
+// ---- MQTT / Home Assistant -------------------------------------------------
+
+static WiFiClient net;
+static MQTTClient mqttClient(2048);
+
+static const char* MQTT_CLIENT_ID = "geoshake";
+static const char* MQTT_STATUS_TOPIC = "geoshake/status";
+static const char* MQTT_EVENT_TOPIC = "geoshake/event";
+static const char* MQTT_AVAILABILITY_TOPIC = "geoshake/availability";
+static const char* MQTT_SHAKING_TOPIC = "geoshake/shaking";
+
+struct MqttSample {
+  double ax, ay, az;
+  double ratio;
+  double noise;
+  double rate;
+  double pga;
+  uint32_t triggers;
+  uint32_t uptime;
+  bool armed;
+};
+
+static QueueHandle_t mqttStatusQueue = nullptr;
+static QueueHandle_t mqttEventQueue = nullptr;
+
+static double lastPga = 0.0;
+
+static bool mqttPublishSample(
+    const char* topic,
+    const MqttSample& sample,
+    bool retained) {
+
+  StaticJsonDocument<512> doc;
+
+  doc["Uptime"] = sample.uptime;
+  doc["ax"] = sample.ax;
+  doc["ay"] = sample.ay;
+  doc["az"] = sample.az;
+  doc["ratio"] = sample.ratio;
+  doc["noise"] = sample.noise;
+  doc["rate"] = sample.rate;
+  doc["pga"] = sample.pga;
+  doc["triggers"] = sample.triggers;
+  doc["armed"] = sample.armed;
+
+  char payload[512];
+  serializeJson(doc, payload, sizeof(payload));
+
+  return mqttClient.publish(topic, payload, retained, 0);
+}
+
+// Register a Home Assistant entity through MQTT discovery.
+static bool mqttDiscover(
+    const char* component,
+    const char* key,
+    const char* name,
+    const char* unit,
+    const char* icon,
+    const char* stateTopic,
+    const char* valueTemplate,
+    int offDelay = 0) {
+
+  StaticJsonDocument<1024> doc;
+
+  doc["name"] = name;
+  doc["unique_id"] = String("geoshake_") + key;
+  doc["state_topic"] = stateTopic;
+  doc["availability_topic"] = MQTT_AVAILABILITY_TOPIC;
+  doc["payload_available"] = "online";
+  doc["payload_not_available"] = "offline";
+  doc["icon"] = icon;
+
+  if (strlen(valueTemplate) > 0) {
+    doc["value_template"] = valueTemplate;
+  }
+
+  if (strcmp(component, "sensor") == 0) {
+    if (strlen(unit) > 0) {
+      doc["unit_of_measurement"] = unit;
+    }
+
+    doc["state_class"] = "measurement";
+    doc["expire_after"] = 30;
+  }
+
+  if (strcmp(component, "binary_sensor") == 0) {
+    doc["payload_on"] = "ON";
+    doc["payload_off"] = "OFF";
+
+    if (offDelay > 0) {
+      doc["off_delay"] = offDelay;
+      doc["device_class"] = "vibration";
+    }
+  }
+
+  JsonObject device = doc.createNestedObject("device");
+  JsonArray identifiers = device.createNestedArray("identifiers");
+
+  identifiers.add("geoshake_diy");
+
+  device["name"] = "GeoShake";
+  device["manufacturer"] = "GeoShake DIY";
+  device["model"] = "ESP32-S3 + LSM6DS3";
+
+  char topic[160];
+  snprintf(topic, sizeof(topic),
+    "homeassistant/%s/geoshake/%s/config",
+    component, key);
+
+  char payload[1024];
+  serializeJson(doc, payload, sizeof(payload));
+
+  return mqttClient.publish(topic, payload, true, 1);
+}
+
+static bool mqttPublishDiscovery() {
+  bool ok = true;
+
+  ok &= mqttDiscover(
+    "sensor", "ax", "Acceleration X",
+    "m/s²", "mdi:axis-x-arrow",
+    MQTT_STATUS_TOPIC, "{{ value_json.ax }}");
+
+  ok &= mqttDiscover(
+    "sensor", "ay", "Acceleration Y",
+    "m/s²", "mdi:axis-y-arrow",
+    MQTT_STATUS_TOPIC, "{{ value_json.ay }}");
+
+  ok &= mqttDiscover(
+    "sensor", "az", "Acceleration Z",
+    "m/s²", "mdi:axis-z-arrow",
+    MQTT_STATUS_TOPIC, "{{ value_json.az }}");
+
+  ok &= mqttDiscover(
+    "sensor", "ratio", "STA/LTA Ratio",
+    "", "mdi:chart-line",
+    MQTT_STATUS_TOPIC, "{{ value_json.ratio }}");
+
+  ok &= mqttDiscover(
+    "sensor", "noise", "Noise Floor",
+    "m/s²", "mdi:waveform",
+    MQTT_STATUS_TOPIC, "{{ value_json.noise }}");
+
+  ok &= mqttDiscover(
+    "sensor", "rate", "Sampling Rate",
+    "Hz", "mdi:speedometer",
+    MQTT_STATUS_TOPIC, "{{ value_json.rate }}");
+
+  ok &= mqttDiscover(
+    "sensor", "pga", "Last PGA",
+    "m/s²", "mdi:earthquake",
+    MQTT_STATUS_TOPIC, "{{ value_json.pga }}");
+
+  ok &= mqttDiscover(
+    "sensor", "triggers", "Trigger Count",
+    "", "mdi:counter",
+    MQTT_STATUS_TOPIC, "{{ value_json.triggers }}");
+
+  ok &= mqttDiscover(
+    "sensor", "uptime", "Uptime",
+    "s", "mdi:clock-outline",
+    MQTT_STATUS_TOPIC, "{{ value_json.Uptime }}");
+
+  ok &= mqttDiscover(
+    "binary_sensor", "armed", "Detector Armed",
+    "", "mdi:shield-check",
+    MQTT_STATUS_TOPIC,
+    "{{ 'ON' if value_json.armed else 'OFF' }}");
+
+  ok &= mqttDiscover(
+    "binary_sensor", "shaking", "Shaking Detected",
+    "", "mdi:earthquake",
+    MQTT_SHAKING_TOPIC, "", 10);
+
+  return ok;
+}
+
+// Networking runs on Core 0, independently of seismic sampling.
+static void mqttTask(void* parameter) {
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname("geoshake");
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  mqttClient.begin(MQTT_HOST, net);
+  mqttClient.setOptions(30, true, 1000);
+
+  mqttClient.setWill(
+    MQTT_AVAILABILITY_TOPIC,
+    "offline", true, 1);
+
+  bool discoveryPublished = false;
+
+  for (;;) {
+
+    if (WiFi.status() != WL_CONNECTED) {
+      discoveryPublished = false;
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+
+    if (!mqttClient.connected()) {
+
+      discoveryPublished = false;
+
+      Serial.println(F("[MQTT] Connecting..."));
+
+      if (!mqttClient.connect(MQTT_CLIENT_ID)) {
+        Serial.println(F("[MQTT] Connection failed"));
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        continue;
+      }
+
+      Serial.println(F("[MQTT] Connected"));
+
+      Serial.print(F("[WiFi] IP address: "));
+      Serial.println(WiFi.localIP());
+    }
+
+    if (!mqttClient.loop()) {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+
+    if (!discoveryPublished) {
+      discoveryPublished = mqttPublishDiscovery();
+
+      if (!discoveryPublished) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        continue;
+      }
+
+      mqttClient.publish(
+        MQTT_SHAKING_TOPIC, "OFF", false, 0);
+
+      mqttClient.publish(
+        MQTT_AVAILABILITY_TOPIC, "online", true, 1);
+
+      Serial.println(F("[MQTT] Discovery published"));
+    }
+
+    MqttSample sample;
+
+    // Events are prioritized over ordinary telemetry.
+    if (xQueuePeek(mqttEventQueue, &sample, 0) == pdTRUE) {
+
+      bool published = mqttPublishSample(
+        MQTT_EVENT_TOPIC, sample, false);
+
+      if (published) {
+        mqttClient.publish(
+          MQTT_SHAKING_TOPIC, "ON", false, 1);
+
+        xQueueReceive(mqttEventQueue, &sample, 0);
+      }
+    }
+
+    // Publish the latest one-second status update.
+    if (xQueueReceive(mqttStatusQueue, &sample, 0) == pdTRUE) {
+      mqttPublishSample(MQTT_STATUS_TOPIC, sample, true);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
 
 static void ringPush(double ax, double ay, double az, double ratio) {
   ring[ringHead] = {ax, ay, az, ratio};
@@ -136,6 +408,35 @@ void setup() {
   Serial.println(F(" s — the long-term average has to fill before triggers arm."));
   Serial.println(F("Keep the desk still. Then knock on it."));
   Serial.println();
+
+  // Initialize MQTT queues.
+  mqttStatusQueue = xQueueCreate(
+    1, sizeof(MqttSample));
+
+  mqttEventQueue = xQueueCreate(
+    8, sizeof(MqttSample));
+
+  if (mqttStatusQueue && mqttEventQueue) {
+
+    BaseType_t started = xTaskCreatePinnedToCore(
+      mqttTask,
+      "mqttTask",
+      8192,
+      nullptr,
+      1,
+      nullptr,
+      0
+    );
+
+    if (started == pdPASS) {
+      Serial.println(F("[MQTT] Networking task started"));
+    } else {
+      Serial.println(F("[MQTT] Failed to start task"));
+    }
+
+  } else {
+    Serial.println(F("[MQTT] Queue allocation failed"));
+  }
 }
 
 void loop() {
@@ -166,7 +467,32 @@ void loop() {
 
   if (r.fired) {
     triggerCount++;
+
+    // Save the most recent reported PGA.
+    lastPga = r.pga;
+
+    // Queue the shaking event for immediate MQTT publishing.
+    const MqttSample event = {
+      ax,
+      ay,
+      az,
+      r.ratio,
+      sqrt(detector.lta),
+      measuredRate,
+      lastPga,
+      triggerCount,
+      millis() / 1000,
+      detector.count >= STALTA_PARAMS.warmupSamples
+    };
+
+    if (mqttEventQueue) {
+      if (xQueueSend(mqttEventQueue, &event, 0) != pdTRUE) {
+        Serial.println(F("[MQTT] Event queue full"));
+      }
+    }
+
     Serial.println();
+
     Serial.println(F("*** SHAKING DETECTED ***"));
     Serial.print(F("  trigger #")); Serial.println(triggerCount);
     Serial.print(F("  STA/LTA  ")); Serial.print(r.ratio, 2);
@@ -202,5 +528,23 @@ void loop() {
     // sqrt(LTA) is the RMS of the background — your noise floor, in m/s^2.
     Serial.print(F("  noise=")); Serial.print(sqrt(detector.lta), 5);
     Serial.print(F("  triggers=")); Serial.println(triggerCount);
+
+    // Send the latest telemetry to the networking task.
+    const MqttSample status = {
+      ax,
+      ay,
+      az,
+      r.ratio,
+      sqrt(detector.lta),
+      measuredRate,
+      lastPga,
+      triggerCount,
+      now / 1000,
+      warm
+    };
+
+    if (mqttStatusQueue) {
+      xQueueOverwrite(mqttStatusQueue, &status);
+    }
   }
 }
